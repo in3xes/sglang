@@ -42,9 +42,13 @@ ROWS = 8
 class TestFdfoAbortRelease(CustomTestCase):
     def setUp(self):
         super().setUp()
+        # torch_native keeps alloc_for_extend's row writes off Triton, which
+        # cannot read these CPU tensors on a machine with a GPU.
         self.enterContext(
             get_context().override_server_args(
-                disable_overlap_schedule=False, pp_size=1
+                disable_overlap_schedule=False,
+                pp_size=1,
+                attention_backend="torch_native",
             )
         )
         self.config = DllmConfig(
