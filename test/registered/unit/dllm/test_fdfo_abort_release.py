@@ -1,4 +1,5 @@
-"""Aborting an FDFO dLLM request gives back its retained block exactly once.
+"""An FDFO dLLM request ended early (abort, timeout, retraction) gives back what
+it holds exactly once.
 
 Real request table, KV allocator, radix cache and request retirer on CPU; only
 the model forward is faked.
@@ -6,6 +7,7 @@ the model forward is faked.
 
 import unittest
 from array import array
+from http import HTTPStatus
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -16,13 +18,16 @@ from sglang.srt.dllm.config import DllmConfig
 from sglang.srt.dllm.mixin.scheduler import DllmManager, SchedulerDllmMixin
 from sglang.srt.dllm.overlap import resolve_dllm_inputs
 from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+from sglang.srt.managers.io_struct import AbortReq
 from sglang.srt.managers.req import Req
 from sglang.srt.managers.req_types import FINISH_ABORT
-from sglang.srt.managers.schedule_batch import ScheduleBatch
+from sglang.srt.managers.schedule_batch import ScheduleBatch, retract_all
 from sglang.srt.managers.scheduler_components.request_retirer import RequestRetirer
 from sglang.srt.managers.tp_worker import TpModelWorker
 from sglang.srt.mem_cache.allocator import TokenToKVPoolAllocator
+from sglang.srt.mem_cache.base_prefix_cache import EvictParams
 from sglang.srt.mem_cache.cache_init_params import CacheInitParams
+from sglang.srt.mem_cache.common import checkpoint_kv_cache
 from sglang.srt.mem_cache.memory_pool import MHATokenToKVPool, ReqToTokenPool
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.runtime_context import get_context
@@ -99,7 +104,11 @@ class TestFdfoAbortRelease(CustomTestCase):
         self.scheduler.batch_result_processor = Mock()
         self.scheduler.token_to_kv_pool_allocator = self.allocator
         self.scheduler.output_streamer = Mock()
-        self.scheduler.stash_chunked_request = Mock()
+        self.scheduler.tree_cache = self.cache
+        # Scheduler.stash_chunked_request outside PD prefill.
+        self.scheduler.stash_chunked_request = lambda req: checkpoint_kv_cache(
+            req, self.cache
+        )
         self.send_abort_output = Mock()
         noop = lambda *_args, **_kwargs: None
         self.scheduler.request_retirer = RequestRetirer(
@@ -178,6 +187,20 @@ class TestFdfoAbortRelease(CustomTestCase):
         self.scheduler.process_batch_result_dllm(batch, result)
         batch.drop_inflight_step()
 
+    def run_block(self, reqs):
+        """Commit one block per request and hand each off to its next block."""
+        # The first round fills every mask; the second persists their KV.
+        self.consume(self.launch(reqs))
+        self.consume(self.launch(reqs))
+        for req in reqs:
+            self.assertIsNotNone(req.dllm_block)
+            self.assertTrue(req.dllm_block.done)
+            self.scheduler.finish_dllm_forward(req)
+            req.init_next_round_input()
+
+    def drain_cache(self):
+        self.cache.evict(EvictParams(num_tokens=self.cache.evictable_size()))
+
     def free_kv(self):
         return sorted(self.allocator.get_all_free_pages().tolist())
 
@@ -239,6 +262,120 @@ class TestFdfoAbortRelease(CustomTestCase):
 
         self.scheduler._abort_dllm_req(survivor)
         self.assert_everything_returned()
+
+    def test_abort_after_block_commits_leaves_only_that_block_cached(self):
+        req = self.req([1])
+        self.run_block([req])
+
+        # Between blocks: the committed block is in the tree, locked by the request.
+        self.assertEqual(list(req.output_ids), [7, 7, 7])
+        self.assertTrue(req.kv.holds_kv)
+        self.assertEqual(self.cache.protected_size(), BLOCK)
+
+        self.scheduler._abort_dllm_req(req)
+
+        self.assertFalse(req.kv.holds_kv)
+        self.assert_no_double_free()
+        # The tree keeps the committed block, unlocked; the request holds nothing.
+        self.assertEqual(self.cache.protected_size(), 0)
+        self.assertEqual(self.cache.evictable_size(), BLOCK)
+        self.assertEqual(
+            self.allocator.available_size(), self.free_kv_at_start - BLOCK
+        )
+        self.drain_cache()
+        self.assert_everything_returned()
+
+    def test_stalled_retraction_releases_the_victim_once_and_it_resumes(self):
+        survivor = self.req([1])
+        victim = self.req([2])
+        self.run_block([survivor, victim])
+
+        self.scheduler._retract_stalled_dllm_request()
+
+        # The newest holder is retracted. It keeps its output and its queue slot.
+        self.assertFalse(victim.kv.holds_kv)
+        self.assertFalse(victim.finished())
+        self.assertIn(victim, list(self.manager.waiting_queue))
+        self.assertEqual(list(victim.output_ids), [7, 7, 7])
+        self.assertIsNone(victim.dllm_block)
+        self.assertFalse(victim.dllm_incomplete_ids)
+        self.assertTrue(survivor.kv.holds_kv)
+        self.assert_no_double_free()
+
+        # Resuming re-encodes the prompt and committed output from a fresh row.
+        victim.init_next_round_input(self.cache)
+        victim.determine_dllm_phase()
+        self.assertEqual(list(victim.full_untruncated_fill_ids[:BLOCK]), [2, 7, 7, 7])
+        self.consume(self.launch([victim]))
+        self.assertTrue(victim.kv.holds_kv)
+        self.assert_no_double_free()
+
+        self.scheduler._abort_dllm_req(victim)
+        self.scheduler._abort_dllm_req(survivor)
+        self.drain_cache()
+        self.assert_everything_returned()
+
+    def test_pause_retract_mid_block_drops_the_block_and_rebuilds_it(self):
+        first = self.req([1])
+        second = self.req([2])
+        self.consume(self.launch([first, second]))
+        self.assertTrue(first.dllm_incomplete_ids)
+
+        # pause_generation(mode="retract") once the in-flight result is processed.
+        self.assertEqual(
+            retract_all(
+                reqs=[first, second], request_retirer=self.scheduler.request_retirer
+            ),
+            [],
+        )
+
+        for req in (first, second):
+            self.assertFalse(req.finished())
+            self.assertFalse(req.kv.holds_kv)
+            self.assertIsNone(req.dllm_block)
+            self.assertFalse(req.dllm_incomplete_ids)
+        # Nothing was committed, so nothing is cached.
+        self.assert_everything_returned()
+
+        # Resuming reruns the block from its masks on fresh KV.
+        for req in (first, second):
+            req.init_next_round_input(self.cache)
+            req.determine_dllm_phase()
+        self.run_block([first, second])
+        self.assertEqual(list(first.output_ids), [7, 7, 7])
+        self.assertEqual(list(second.output_ids), [7, 7, 7])
+
+        self.scheduler._abort_dllm_req(first)
+        self.scheduler._abort_dllm_req(second)
+        self.drain_cache()
+        self.assert_everything_returned()
+
+    def test_timeout_abort_keeps_its_reason_and_releases_once(self):
+        req = self.req([1])
+        self.consume(self.launch([req]))
+        message = "Request running timeout reached."
+        reason = {
+            "type": "abort",
+            "status_code": HTTPStatus.SERVICE_UNAVAILABLE,
+            "message": message,
+        }
+
+        # Scheduler.abort_request first aborts the request in its dLLM list.
+        self.manager.waiting_queue.abort(
+            AbortReq(
+                rid=req.rid,
+                exact_match=True,
+                abort_message=message,
+                finished_reason=reason,
+            )
+        )
+
+        self.assertFalse(req.kv.holds_kv)
+        self.assert_everything_returned()
+        self.send_abort_output.assert_called_once()
+        # The client must see the timeout, not a generic abort.
+        sent = self.send_abort_output.call_args.args[0]
+        self.assertEqual(sent.finished_reason, reason)
 
 
 if __name__ == "__main__":
